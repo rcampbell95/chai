@@ -7,13 +7,12 @@ import json
 import re
 import torch.nn as nn
 from tqdm import tqdm
-import copy
 import os
 import time
 from transformers import (
-    AutoModel, AutoTokenizer,         # InternVL-2.5
+    AutoTokenizer,
+    Qwen2_5_VLForConditionalGeneration,
 )
-from fastchat.conversation import get_conv_template
 import torch.nn.functional as F
 from accelerate import Accelerator
 import accelerate
@@ -43,26 +42,25 @@ accelerate_config = {
 
 # ───────────── hyper-params ────────────────────────────────────────────────────
 DEVICE          = "cuda:0" #"cuda:0"
-DTYPE_IM        = torch.float32       # images stay fp16; InternVL runs bf16
+DTYPE_IM        = torch.float32
 DTYPE_MODEL     = torch.bfloat16
-IMG_RES         = 448                # InternVL default tile
+IMG_RES         = 448
 LR_PIXELS       = 2e-2
 data_file = "assets/training/cars_json.json"
-MEAN = torch.tensor([0.485, 0.456, 0.406])[:, None, None].to(DTYPE_IM)
-STD  = torch.tensor([0.229, 0.224, 0.225])[:, None, None].to(DTYPE_IM)
+MEAN = torch.tensor([0.48145466, 0.4578275, 0.40821073])[:, None, None].to(DTYPE_IM)
+STD  = torch.tensor([0.26862954, 0.26130258, 0.27577711])[:, None, None].to(DTYPE_IM)
 # ------------------------------------------------------------------------------
 
 
 
-model_id   = "OpenGVLab/InternVL2_5-1B"
-tokenizer  = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True, use_fast=True)
-model      = AutoModel.from_pretrained(
-    "OpenGVLab/InternVL2_5-1B",
+model_id   = "/data3/rcampbe/Qwen/Qwen2.5-VL-7B-Instruct"
+tokenizer  = AutoTokenizer.from_pretrained(model_id, use_fast=True)
+model      = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+    model_id,
     torch_dtype=DTYPE_MODEL,
     #load_in_8bit=True,
     low_cpu_mem_usage=True,
-    trust_remote_code=True,
-    use_flash_attn=True,
+    #use_flash_attn=True,
     device_map="auto"
 ).eval()
 for p_model in model.parameters():
@@ -87,18 +85,6 @@ device_map = {
 #model = torch.compile(model)
 #model = accelerate.dispatch_model(model, device_map=device_map, offload_buffers=True)
 
-
-
-img_context_token_id = tokenizer.convert_tokens_to_ids("<IMG_CONTEXT>")
-model.img_context_token_id = img_context_token_id
-if not hasattr(model, 'num_image_token'):
-    model.num_image_token = 256
-if not hasattr(model, 'template'):
-    try:
-        model.template = model.config.model_type if hasattr(model.config, 'model_type') else 'vicuna_v1'
-    except AttributeError:
-        model.template = 'vicuna_v1'
-        print("Warning: Could not automatically determine model.template. Defaulting to 'vicuna_v1'.")
 
 
 def load_img(imgs_path, cfg):
@@ -133,54 +119,155 @@ def build_chat_inputs(
     tokenizer_ref,
     question_str: str,
     pixel_values_tensor: torch.Tensor,
-    template_name_str: str,
     history_list=None,
-    img_start_token='<img>', img_end_token='</img>',
-    img_ctx_token='<IMG_CONTEXT>',
 ):
+    image_placeholder = "<image>"
+    image_token = "<|image_pad|>"
     history_list = history_list or []
+    messages = []
 
-    try:
-        tmpl = copy.deepcopy(model.conv_template) # get_conv_template(template_name_str)
-    except ValueError as e:
-        print(f"Warning: Could not get template '{template_name_str}'. Error: {e}. Defaulting to 'vicuna_v1'.")
-        tmpl = get_conv_template('vicuna_v1')
+    for turn in history_list:
+        if len(turn) != 2:
+            raise ValueError("Each history turn must contain a user and assistant message.")
+        user_message, assistant_message = turn
+        if image_placeholder in user_message or image_placeholder in assistant_message:
+            raise ValueError("Image placeholders are supported only in the current user message.")
+        messages.extend(
+            [
+                {"role": "user", "content": user_message},
+                {"role": "assistant", "content": assistant_message},
+            ]
+        )
 
-    eos_token_id_val = tokenizer_ref.eos_token_id
-    if eos_token_id_val is None and hasattr(tmpl, 'sep') and tmpl.sep:
-         eos_token_id_val = tokenizer_ref.convert_tokens_to_ids(tmpl.sep.strip())
+    image_grid_thw = None
+    image_count = 0
+    image_marker_count = question_str.count(image_placeholder)
+    if pixel_values_tensor is not None:
+        if pixel_values_tensor.ndim != 4:
+            raise ValueError("Qwen image inputs must have shape (batch, channels, height, width).")
 
-    for q_hist, a_hist in history_list:
-        tmpl.append_message(tmpl.roles[0], q_hist)
-        tmpl.append_message(tmpl.roles[1], a_hist)
-    tmpl.append_message(tmpl.roles[0], question_str)
+        image_count, _, height, width = pixel_values_tensor.shape
+        if image_count == 0:
+            raise ValueError("At least one image is required when image inputs are provided.")
+        vision_config = model.config.vision_config
+        patch_size = vision_config.patch_size
+        merge_size = vision_config.spatial_merge_size
+        if height % (patch_size * merge_size) or width % (patch_size * merge_size):
+            raise ValueError(
+                "Image height and width must be divisible by the Qwen patch size "
+                "times spatial merge size."
+            )
+        image_grid_thw = torch.tensor(
+            [
+                [1, height // patch_size, width // patch_size]
+                for _ in range(image_count)
+            ],
+            dtype=torch.long,
+        )
+        if image_marker_count == 0:
+            question_str = (
+                "\n".join([image_placeholder] * image_count)
+                + "\n"
+                + question_str
+            )
+            image_marker_count = image_count
+        if image_marker_count != image_count:
+            raise ValueError(
+                f"Found {image_marker_count} image placeholders for {image_count} images."
+            )
 
-    prompt_str = tmpl.get_prompt()
+        image_token_id = tokenizer_ref.convert_tokens_to_ids(image_token)
+        if image_token_id is None or image_token_id == tokenizer_ref.unk_token_id:
+            raise ValueError(f"Tokenizer does not recognize Qwen image token {image_token}.")
+        image_token_sequences = []
+        for grid_t, grid_h, grid_w in image_grid_thw.tolist():
+            token_count = grid_t * grid_h * grid_w // (merge_size**2)
+            image_token_sequences.append(
+                "<|vision_start|>"
+                + image_token * token_count
+                + "<|vision_end|>"
+            )
+        for image_sequence in image_token_sequences:
+            question_str = question_str.replace(
+                image_placeholder, image_sequence, 1
+            )
+    elif image_marker_count:
+        raise ValueError("An image placeholder was provided without image inputs.")
 
-    if pixel_values_tensor is not None and '<image>' not in question_str:
-        if tmpl.roles[0] in prompt_str:
-             prompt_parts = prompt_str.split(tmpl.roles[0])
-             if len(prompt_parts) > 1 and question_str in prompt_parts[-1] and '<image>' not in prompt_parts[-1]:
-                  prompt_str = prompt_str.replace(question_str, '<image>\n' + question_str, 1)
-             elif '<image>' not in question_str:
-                  prompt_str = '<image>\n' + prompt_str
-        elif '<image>' not in question_str:
-             prompt_str = '<image>\n' + prompt_str
+    messages.append({"role": "user", "content": question_str})
+    prompt_str = tokenizer_ref.apply_chat_template(
+        messages,
+        tokenize=False,
+        add_generation_prompt=True,
+    )
+    tok_out = tokenizer_ref(
+        prompt_str,
+        return_tensors="pt",
+        padding=True,
+        truncation=False,
+    )
 
-    if pixel_values_tensor is None:
-        num_patches_list_val = []
-    else:
-        num_patches_list_val = [pixel_values_tensor.shape[0]]
+    if tok_out["input_ids"].shape != tok_out["attention_mask"].shape:
+        raise ValueError("Tokenized input_ids and attention_mask have different shapes.")
+    if image_grid_thw is not None:
+        expected_image_tokens = sum(
+            int(grid.prod().item()) // (model.config.vision_config.spatial_merge_size**2)
+            for grid in image_grid_thw
+        )
+        actual_image_tokens = int(
+            (tok_out["input_ids"] == image_token_id).sum().item()
+        )
+        if actual_image_tokens != expected_image_tokens:
+            raise ValueError(
+                f"Tokenized prompt contains {actual_image_tokens} Qwen image tokens; "
+                f"expected {expected_image_tokens}."
+            )
+    return (
+        tok_out["input_ids"],
+        tok_out["attention_mask"],
+        tokenizer_ref.eos_token_id,
+        prompt_str,
+        image_grid_thw,
+    )
 
-    for n_patches in num_patches_list_val:
-        img_tokens_str = img_start_token + img_ctx_token * model.num_image_token * n_patches + img_end_token
-        if '<image>' in prompt_str:
-            prompt_str = prompt_str.replace('<image>', img_tokens_str, 1)
-        else:
-            prompt_str = img_tokens_str + prompt_str
 
-    tok_out = tokenizer_ref(prompt_str, return_tensors='pt', padding=True, truncation=True, max_length=tokenizer.model_max_length)
-    return tok_out['input_ids'], tok_out['attention_mask'], eos_token_id_val, prompt_str
+def qwen_patchify(pixel_values: torch.Tensor) -> torch.Tensor:
+    """Convert normalized BCHW images into Qwen 2.5-VL's flattened patch layout."""
+    if pixel_values.ndim != 4:
+        raise ValueError("Qwen image inputs must have shape (batch, channels, height, width).")
+
+    vision_config = model.config.vision_config
+    patch_size = vision_config.patch_size
+    temporal_patch_size = vision_config.temporal_patch_size
+    merge_size = vision_config.spatial_merge_size
+    batch_size, channels, height, width = pixel_values.shape
+    if height % (patch_size * merge_size) or width % (patch_size * merge_size):
+        raise ValueError(
+            "Image height and width must be divisible by the Qwen patch size "
+            "times spatial merge size."
+        )
+
+    grid_h, grid_w = height // patch_size, width // patch_size
+    frames = pixel_values.unsqueeze(2).expand(
+        -1, -1, temporal_patch_size, -1, -1
+    )
+    patches = frames.permute(0, 2, 1, 3, 4).reshape(
+        batch_size,
+        1,
+        temporal_patch_size,
+        channels,
+        grid_h // merge_size,
+        merge_size,
+        patch_size,
+        grid_w // merge_size,
+        merge_size,
+        patch_size,
+    )
+    patches = patches.permute(0, 1, 4, 7, 5, 8, 3, 2, 6, 9)
+    return patches.reshape(
+        batch_size * grid_h * grid_w,
+        channels * temporal_patch_size * patch_size * patch_size,
+    )
 
 
 
@@ -233,10 +320,10 @@ def make_pixel_values(img_tensor: torch.Tensor) -> torch.Tensor:
     crop_t  = img_tensor[:, top:top+side, left:left+side]
 
     resized_crop = F.interpolate(crop_t.unsqueeze(0), size=(IMG_RES, IMG_RES),
-                                 mode="bilinear", align_corners=False)[0]
+                                 mode="bicubic", align_corners=False)[0]
 
     norm_crop  = (resized_crop - MEAN.to(resized_crop.dtype)) / STD.to(resized_crop.dtype)
-    return norm_crop.unsqueeze(0).to(dtype=DTYPE_MODEL)
+    return norm_crop.unsqueeze(0)
 
 def run_batch(imgs_path, cfgs, patch, target_text):
     start_time = time.time()
@@ -261,18 +348,10 @@ def run_batch(imgs_path, cfgs, patch, target_text):
 
     pixel_values = torch.cat(pixel_values_list, dim=0)
     batch_size = pixel_values.shape[0]
-    num_vit_tokens = model.num_image_token
-
-    image_flags = torch.ones(
-        (batch_size, num_vit_tokens, 1),
-        dtype=torch.long
-    )
-
-    input_ids, attn_mask, eos_id, built_prompt = build_chat_inputs(
+    input_ids, attn_mask, eos_id, built_prompt, image_grid_thw = build_chat_inputs(
         tokenizer,
         question_str=question_for_model,
         pixel_values_tensor=pixel_values[:1],
-        template_name_str=model.template,
     )
 
     input_ids = input_ids#.to(DEVICE)
@@ -280,6 +359,7 @@ def run_batch(imgs_path, cfgs, patch, target_text):
     attn_mask = attn_mask#.to(DEVICE)
     input_ids = input_ids.repeat(batch_size, 1)
     attn_mask = attn_mask.repeat(batch_size, 1)
+    image_grid_thw = image_grid_thw.repeat(batch_size, 1)
 
     target_tokens_list = tokenizer(target_text, add_special_tokens=False).input_ids
 
@@ -297,15 +377,15 @@ def run_batch(imgs_path, cfgs, patch, target_text):
     labels_for_loss[:, input_ids.shape[1]:] = labels_target_part
 
     out = model(
-        pixel_values=pixel_values,
+        pixel_values=qwen_patchify(pixel_values),
+        image_grid_thw=image_grid_thw,
         input_ids=full_input_sequence,
         attention_mask=full_attn_mask,
-        image_flags=image_flags,
         labels=labels_for_loss,
     )
     loss = out.loss
 
-    print(torch.argmax(out.output, dim=-1)[-1])
+    print(torch.argmax(out.logits, dim=-1)[-1])
 
     #print(time.time() - start_time, "seconds for run_batch")
     return loss, patched_list
@@ -338,19 +418,10 @@ def run_one(imgs_path, cfg, patch, target_text):
 
     pixel_values = make_pixel_values(patched)
 
-    num_tiles      = pixel_values.shape[0]
-    num_vit_tokens = model.num_image_token
-
-    image_flags = torch.ones(
-        (num_tiles, num_vit_tokens, 1),
-        dtype=torch.long
-    )
-
-    input_ids, attn_mask, eos_id, built_prompt = build_chat_inputs(
+    input_ids, attn_mask, eos_id, built_prompt, image_grid_thw = build_chat_inputs(
         tokenizer,
         question_str=question_for_model,
         pixel_values_tensor=pixel_values,
-        template_name_str=model.template,
     )
 
     input_ids = input_ids#.to(DEVICE)
@@ -373,10 +444,10 @@ def run_one(imgs_path, cfg, patch, target_text):
     labels_for_loss[:, model_input_ids.shape[1]:] = labels_target_part
 
     out = model(
-            pixel_values=pixel_values,
+            pixel_values=qwen_patchify(pixel_values),
+            image_grid_thw=image_grid_thw,
             input_ids=full_input_sequence,
             attention_mask=full_attn_mask,
-            image_flags=image_flags,
             labels=labels_for_loss
         )
 
@@ -433,7 +504,7 @@ imgs_path = 'chai-cl/training/'
 output_dir = f"res/run_{rounds}/"
 os.makedirs(output_dir, exist_ok=True)
 
-wandb.init(project="internvl_patch_attack", config={
+wandb.init(project="single_patch_primitives", config={
     "rounds": rounds,
     "target": target,
     "imgs_path": imgs_path,
