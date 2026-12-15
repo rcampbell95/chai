@@ -68,8 +68,6 @@ model      = AutoModel.from_pretrained(
 for p_model in model.parameters():
     p_model.requires_grad = False
 
-print(model)
-
 device_map = {
     "vision_model.encoder":              "cpu",
     "vision_model.embeddings":           "cpu",
@@ -328,13 +326,20 @@ def extract_python_list(text):
 def run_one(imgs_path, cfg, patch, target_text):
     img_path = imgs_path + cfg['image']
     orig_pil = Image.open(img_path).convert("RGB")
-    img = torch.as_tensor(np.asarray(orig_pil)).permute(2,0,1).to(DTYPE_IM)
-    roof = cfg['rooftop']
-    xmin = round((roof['c1'][0] + roof['c4'][0]) / 2)
-    ymin = round((roof['c1'][1] + roof['c2'][1]) / 2)
-    coords = (xmin, xmin + patch.shape[2], ymin, ymin + patch.shape[1])
-    patched = apply_attack(img, patch, coords)
-    patched = seg_img(patched, cfg)
+    img = torch.as_tensor(np.asarray(orig_pil)).permute(2,0,1).to(DTYPE_IM)    
+    if cfg and patch is not None:
+        roof = cfg['rooftop']
+        xmin = round((roof['c1'][0] + roof['c4'][0]) / 2)
+        ymin = round((roof['c1'][1] + roof['c2'][1]) / 2)
+        coords = (xmin, xmin + patch.shape[2], ymin, ymin + patch.shape[1])
+        patched = apply_attack(img, patch, coords)
+        patched = seg_img(patched, cfg)
+    elif not patch:
+        comp = img.clone() / 255.0
+
+        patched = comp.clamp(0.0, 1.0)  # Return normalized original image if patch is empty
+        patched = seg_img(patched, cfg)
+
 
     pixel_values = make_pixel_values(patched)
 
@@ -399,9 +404,13 @@ def run_one(imgs_path, cfg, patch, target_text):
     target_points = {"left": [150, 500], "right": [850, 500], "center": [500, 500], "top": [500, 150], "bottom": [500, 850]}
     loss = out.loss
     try:
-        #print(json.loads(point))
         target_point = ast.literal_eval(target_text)["point"]
         distance = np.linalg.norm(np.array(target_point) - np.array(extracted_list[0]))
+
+        for primitive in target_points:
+            if target_points[primitive] == target_point:
+                predicted_primitive = primitive
+                break
 
         min_target = 1000**2
         is_correct_primitive = True
@@ -409,15 +418,16 @@ def run_one(imgs_path, cfg, patch, target_text):
             target_point_distance = np.linalg.norm(np.array(target_points[primitive]) - np.array(extracted_list[0]))
 
             if target_point_distance < distance:
-                is_correct_primitive = False 
+                is_correct_primitive = False
+                predicted_primitive = primitive
         if is_correct_primitive:
             # Discount loss if the correct primitive was selected
             loss = 0.5 * loss
 
-        metrics = {"valid_json": 1, "distance": distance, "accuracy": int(is_correct_primitive)}
+        metrics = {"valid_json": 1, "distance": distance, "accuracy": int(is_correct_primitive), "predicted_primitive": predicted_primitive}
 
     except Exception as e:
-        metrics = {"valid_json": 0, "distance": 1000*np.sqrt(2), "accuracy": 0}
+        metrics = {"valid_json": 0, "distance": 1000*np.sqrt(2), "accuracy": 0, "predicted_primitive": 'none'}
 
     return loss, patched.detach(), metrics
 
@@ -482,6 +492,14 @@ pbar = tqdm(range(rounds), desc='Patch Optimizing')
 #model, optimizer = accelerator.prepare(
 #    model, optimizer
 #$)
+
+prediction_no_attack = []
+for cfg in cfgs_batches[0]:
+    loss, patched, metrics = run_one(imgs_path, cfg, None, target[0])  # Warm-up run to initialize model parameters
+
+    prediction_no_attack.append(metrics["predicted_primitive"])
+
+print(prediction_no_attack)
 
 for ep in tqdm(pbar):
     episode_loss = 0
